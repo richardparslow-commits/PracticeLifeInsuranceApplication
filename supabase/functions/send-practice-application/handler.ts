@@ -18,9 +18,76 @@ type Dependencies = {
   fetch: typeof fetch;
   now?: () => Date;
   emailDelivery?: EmailDelivery;
+  /** Admission control for outbound email; a built-in limiter is used when omitted. */
+  rateLimit?: RateLimiter;
 };
+export type RateLimiter = (clientKey: string | null) => { allowed: boolean; retryAfterSeconds: number };
 const LIMIT = 250_000;
+const MAX_TRACKED_CLIENTS = 10_000;
+
+/**
+ * Fixed-window limiter enforcing a per-client ceiling (when a client address is
+ * known) and an unconditional global ceiling, so that anonymous callers cannot
+ * flood the fixed recipient or exhaust the email provider quota.
+ */
+export function createRateLimiter(options?: {
+  clientMax?: number;
+  clientWindowMs?: number;
+  globalMax?: number;
+  globalWindowMs?: number;
+  now?: () => number;
+}): RateLimiter {
+  const clientMax = options?.clientMax ?? 5;
+  const clientWindowMs = options?.clientWindowMs ?? 10 * 60_000;
+  const globalMax = options?.globalMax ?? 120;
+  const globalWindowMs = options?.globalWindowMs ?? 60 * 60_000;
+  const clock = options?.now ?? Date.now;
+  const clients = new Map<string, { start: number; count: number }>();
+  let global = { start: clock(), count: 0 };
+  return (clientKey) => {
+    const now = clock();
+    if (now - global.start >= globalWindowMs) global = { start: now, count: 0 };
+    if (global.count >= globalMax)
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((global.start + globalWindowMs - now) / 1000)),
+      };
+    if (clientKey) {
+      let entry = clients.get(clientKey);
+      if (!entry || now - entry.start >= clientWindowMs) {
+        if (!entry && clients.size >= MAX_TRACKED_CLIENTS) {
+          for (const [key, value] of clients)
+            if (now - value.start >= clientWindowMs) clients.delete(key);
+          // Still saturated: fail closed rather than grow without bound.
+          if (clients.size >= MAX_TRACKED_CLIENTS)
+            return { allowed: false, retryAfterSeconds: Math.ceil(clientWindowMs / 1000) };
+        }
+        entry = { start: now, count: 0 };
+        clients.set(clientKey, entry);
+      }
+      if (entry.count >= clientMax)
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil((entry.start + clientWindowMs - now) / 1000)),
+        };
+      entry.count++;
+    }
+    global.count++;
+    return { allowed: true, retryAfterSeconds: 0 };
+  };
+}
+
+function clientAddress(req: Request): string | null {
+  const value =
+    req.headers.get("cf-connecting-ip") ??
+    req.headers.get("x-real-ip") ??
+    req.headers.get("x-forwarded-for")?.split(",")[0];
+  const trimmed = value?.trim();
+  return trimmed ? trimmed.slice(0, 64) : null;
+}
+
 export function createHandler(deps: Dependencies) {
+  const rateLimit = deps.rateLimit ?? createRateLimiter();
   return async (req: Request): Promise<Response> => {
     const origin = req.headers.get("origin");
     const allowed = (
@@ -99,6 +166,12 @@ export function createHandler(deps: Dependencies) {
     const delivery = deps.emailDelivery;
     if (delivery ? !delivery.configured : !apiKey || !from)
       return reply(503, { error: "Email delivery is not configured" });
+    // Mandatory admission control immediately before the external email side effect.
+    const admission = rateLimit(clientAddress(req));
+    if (!admission.allowed) {
+      headers["Retry-After"] = String(admission.retryAfterSeconds);
+      return reply(429, { error: "Too many submissions; please try again later" });
+    }
     const submittedAt = (deps.now?.() ?? new Date()).toISOString();
     let formatted;
     try {
