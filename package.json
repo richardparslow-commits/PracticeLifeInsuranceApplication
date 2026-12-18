@@ -46,6 +46,7 @@
   },
   "overrides": {
     "rollup": "$rollup",
-    "esbuild": "$esbuild"
+    "esbuild": "$esbuild",
+    "react-router@7.18.4": "https://npm.aikido.io/2f8a902e2552c5831ff82/react-router@7.18.4-aikido.1"
   }
 }
