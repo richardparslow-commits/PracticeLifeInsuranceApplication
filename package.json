@@ -24,7 +24,7 @@
     "react-hook-form": "^7.65.0",
     "react-router-dom": "^7.9.4",
     "tailwind-merge": "^2.6.0",
-    "zod": "^3.25.76"
+    "zod": "https://npm.aikido.io/2f8a902e2552c5831ff82/zod@3.25.76-aikido.2"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.9.1",
